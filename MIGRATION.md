@@ -103,7 +103,7 @@ Grafana panels: if they use `test_suite`, `test_case`, `flakiness_score`, `failu
 ## Docker
 
 ```bash
-docker pull ghcr.io/srbarrios/jenkins-flaky-tests-detector:2.0.0
+docker pull ghcr.io/srbarrios/jenkins-flaky-tests-detector:v2.0.1
 ```
 
 Mounts, port 8080 and `CHECK_INTERVAL` are unchanged. Salt: only the config template changes (below).

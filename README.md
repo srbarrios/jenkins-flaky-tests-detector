@@ -131,7 +131,7 @@ Tests: `pip install -r requirements-dev.txt && python -m pytest`.
 
 Only the config template changed with v2. The container state is the same as before, with the image pinned to a version.
 
-  * **Registry:** `ghcr.io/srbarrios/jenkins-flaky-tests-detector` (pin a tag, e.g. `:2.0.0`)
+  * **Registry:** `ghcr.io/srbarrios/jenkins-flaky-tests-detector` (pin a tag, e.g. `:v2.0.1`)
   * **Salt state:** `monitoring.jenkins_flaky_tests_detector`
   * **Pillar:** the API key (optional) is managed in the Salt Pillar.
 
@@ -150,7 +150,7 @@ output:
   filename: "flaky_tests.json"
 ```
 
-In the state, replace `prom_url` with `exporter_url: {{ pillar['flaky_tests_detection']['exporter_url'] }}`, set `image: ghcr.io/srbarrios/jenkins-flaky-tests-detector:2.0.0` and keep the binds, port and `CHECK_INTERVAL`. In the Pillar, `prometheus_url` becomes `exporter_url`. Stay on v1 with the image `:v1.0.0` and the old template (see [MIGRATION.md](MIGRATION.md)).
+In the state, replace `prom_url` with `exporter_url: {{ pillar['flaky_tests_detection']['exporter_url'] }}`, set `image: ghcr.io/srbarrios/jenkins-flaky-tests-detector:v2.0.1` and keep the binds, port and `CHECK_INTERVAL`. In the Pillar, `prometheus_url` becomes `exporter_url`. Stay on v1 with the image `:v1.0.0` and the old template (see [MIGRATION.md](MIGRATION.md)).
 
 ## Grafana Integration
 
