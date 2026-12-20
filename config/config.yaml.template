@@ -1,13 +1,17 @@
-prometheus:
-  url: "PROMETHEUS_URL"
-  # Change this to "all" to auto-discover everything
-  job_name: "JENKINS_JOB_NAME"
-  lookback_days: 15
-  step_seconds: 3600 # 1 hour resolution
+# jenkins-flaky-tests-detector v2
+# Reads the verdicts of jenkins-testops-exporter (>= v0.2.0). It does NOT read Prometheus any more.
+exporter:
+  url: "http://jenkins-testops-exporter:9118"
+  # job: "all"            # or one exact Jenkins job name
+  # type: ""              # only one test type (unit, integration, e2e...)
+  # timeout_seconds: 30
 
+# Optional. Without a key everything still works: ambiguous tests keep the exporter's verdict.
+# The key can also come from the GEMINI_API_KEY (or GOOGLE_API_KEY) environment variable.
 gemini:
   api_key: "YOUR_API_KEY"
   model: "gemini-2.5-flash"
+  max_tests_per_run: 50       # hard cap of LLM calls per run (cost guard); 0 turns the LLM off
 
 output:
   directory: "/data"
