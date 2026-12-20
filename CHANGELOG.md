@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.1
+
+Fixed
+- The container image is now published for `linux/amd64` **and** `linux/arm64` (Apple Silicon, Graviton). `2.0.0` was amd64 only, so `docker pull` failed on arm64 machines with "no matching manifest". The code is the same as 2.0.0. The `v1.0.0` image stays amd64 only.
+
 ## 2.0.0
 
 **BREAKING CHANGE.** Version 2 reads [`jenkins-testops-exporter`](https://github.com/srbarrios/jenkins-testops-exporter) (v0.2.0 or later) instead of Prometheus. It does not work with the old `jenkins-exporter` metrics, and the `prometheus:` section of the configuration is gone. See [MIGRATION.md](MIGRATION.md). Version 1 stays available (`v1.0.0` tag, `ghcr.io/srbarrios/jenkins-flaky-tests-detector:v1.0.0`, branch `legacy/v1`).
