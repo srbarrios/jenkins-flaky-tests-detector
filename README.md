@@ -1,27 +1,41 @@
-# AI-Driven Flaky Test Detection Agent
+# AI-assisted Flaky Test Detector
+
+> ## ⚠️ BREAKING CHANGE in v2: it now needs `jenkins-testops-exporter`
+>
+> **Version 2 does not work with the old `jenkins-exporter` / Prometheus setup.** It reads the verdicts served by [`jenkins-testops-exporter`](https://github.com/srbarrios/jenkins-testops-exporter) **v0.2.0 or later**, and its configuration changed (`prometheus:` became `exporter:`).
+>
+> - **Running v1 and happy with it?** Do nothing. Pin `ghcr.io/srbarrios/jenkins-flaky-tests-detector:v1.0.0` (or the tag `v1.0.0` / branch `legacy/v1`). **Do not re-pull `:latest`**: it is v2 now and it will stop with an error that points to the migration guide.
+> - **Want v2?** Follow [MIGRATION.md](MIGRATION.md). The output file `flaky_tests.json` keeps its six fields, so Grafana panels keep working.
+> - What changed and why: [CHANGELOG.md](CHANGELOG.md).
 
 <img width="1024" height="559" alt="image" src="https://github.com/user-attachments/assets/351363d2-f7db-42bd-ba63-1aa4c44b2414" />
 
 ## Overview
 
-The `flaky-detector` is an observability agent designed to restore trust in the CI/CD pipeline. It tackles the "Crisis of Determinism" by distinguishing between legitimate code regressions and non-deterministic "flaky" tests.
+`jenkins-testops-exporter` already tells you, for every failing test, whether it looks **flaky, a regression, fixed or environmental**, with a score and an explanation, using exact build history and code revisions. Most cases are clear and need nothing else.
 
-Unlike static dashboards that merely count failures, this tool:
+Some are not: a test that just started failing, or one with a mixed past. The exporter calls those **`ambiguous`**. This detector:
 
-1.  **Harvests** historical failure patterns from Prometheus (via `jenkins-exporter`).
-2.  **Reconstructs** sparse time-series signals (inferring "pass" states where data is missing).
-3.  **Analyzes** these patterns using Google's **Gemini Pro** LLM to identify chaotic oscillation vs. linear regression.
-4.  **Exposes** the results as a JSON endpoint for real-time visualization in Grafana.
+1. **Reads** every verdict from the exporter (`GET /api/v1/tests`).
+2. **Keeps** the clear ones as they are (source `rules`).
+3. **Asks Gemini only about the `ambiguous` ones**, giving it the pass/fail history with the points where the code changed. The answer must be valid JSON with a known pattern, a score from 0 to 1 and a short reason; anything else is discarded.
+4. **Writes** `flaky_tests.json` and serves it over HTTP for Grafana (Infinity data source).
+
+If there is no API key, or the LLM fails, nothing breaks: the ambiguous tests keep the exporter's verdict (`source: rules-fallback`). If the exporter cannot be reached, the previous report is left untouched.
+
+What the LLM can and cannot do here: it sees the history of one test, not your code or your logs. It helps to separate "unlucky three failures in a row" from "dead since the last release" in borderline histories, but it is an opinion. Every entry says where its verdict came from (`source`, `rule_pattern`), so you can tell.
+
+Cost: a call only happens for an ambiguous test whose history changed since the last time (answers are cached in `llm_cache.json`), at most `gemini.max_tests_per_run` (50) per run.
 
 ## Architecture
 
 ```mermaid
 graph TD
-    A[Jenkins CI] -->|Builds| B(jenkins-exporter)
-    B -->|Scrape| C[Prometheus]
-    C -->|Query 15d History| D[flaky-detector]
-    D -->|Time Series Data| E[Processed by a set of rules, otherwise ask Gemini LLM]
-    E -->|JSON Classification| D
+    A[Jenkins CI] -->|Builds, JUnit reports| B(jenkins-testops-exporter)
+    B -->|Rules: flaky, regression, fixed, environmental, ambiguous| B
+    B -->|GET /api/v1/tests| D[flaky-detector]
+    D -->|Only ambiguous tests| E[Gemini]
+    E -->|JSON verdict, validated| D
     D -->|Writes| F[flaky_tests.json]
     F -->|Served via HTTP| G[Grafana Infinity DS]
 ```
@@ -30,163 +44,113 @@ graph TD
 
 ```text
 .
-├── Dockerfile              # Multi-stage build for the agent & web server
-├── entrypoint.sh           # Orchestrates the web server and detection loop
-├── requirements.txt        # Python dependencies
+├── Dockerfile
+├── entrypoint.sh           # Web server + detection loop
+├── requirements.txt
+├── MIGRATION.md            # v1 -> v2
+├── CHANGELOG.md
+├── config/config.yaml.template
 ├── src/
-│   ├── flaky_detector.py   # Core logic: Prometheus fetch + Gemini Analysis
-│   └── serve_results.py    # Sidecar HTTP server for Grafana
-└── README.md
+│   ├── flaky_detector.py   # Entry point
+│   ├── serve_results.py    # Sidecar HTTP server for Grafana
+│   └── detector/           # config, exporter client, Gemini judge, pipeline
+└── tests/                  # pytest (fake exporter server, mocked LLM)
 ```
 
 ## Configuration
 
-The application requires a configuration file (YAML). When running in Docker, this file is expected at `/app/config.yaml`.
-
-### `config.yaml` Structure
+When running in Docker the file is expected at `/app/config.yaml`.
 
 ```yaml
-prometheus:
-  url: "PROMETHEUS_URL"
-  # Change this to "all" to auto-discover everything
-  job_name: "JENKINS_JOB_NAME"
-  lookback_days: 60
-  step_seconds: 3600 # 1 hour resolution
+exporter:
+  url: "http://jenkins-testops-exporter:9118"   # required
+  job: "all"                # or one exact job name
+  # type: ""                # only unit / integration / e2e ...
+  # timeout_seconds: 30
 
-gemini:
-  api_key: "YOUR_GOOGLE_API_KEY"
+gemini:                     # the whole section is optional
+  api_key: "YOUR_API_KEY"   # or env GEMINI_API_KEY / GOOGLE_API_KEY
   model: "gemini-2.5-flash"
+  max_tests_per_run: 50     # 0 turns the LLM off
 
 output:
   directory: "/data"
   filename: "flaky_tests.json"
 ```
 
+Requirements on the exporter: **v0.2.0 or later**, `tests.classification` enabled (default), and `collector.state_file` set so histories survive restarts.
+
+## The output
+
+A list; the first six fields are the same as in v1.
+
+```json
+{
+  "job_name": "shop/e2e/nightly",
+  "test_suite": "e2e.web.SearchTest",
+  "test_case": "testSearch03",
+  "flakiness_score": 0.95,
+  "failure_pattern": "FLAKY",
+  "reasoning": "Flipped between pass and fail 1 time(s) on the same code revision.",
+  "source": "rules",
+  "test_type": "e2e",
+  "labels": {"environment": "qa", "version": "5.2.0-rc1"},
+  "rule_pattern": "FLAKY",
+  "rule_reason": "same_revision_flip",
+  "history": "PPPPPPPPPFPFP"
+}
+```
+
+`failure_pattern` is `FLAKY`, `REGRESSION`, `FIXED`, `ENVIRONMENTAL` or `AMBIGUOUS`. `source` is `rules` (exporter verdict), `llm` (Gemini answered now, `llm_model` is added), `llm-cache` (Gemini answered earlier for the same history) or `rules-fallback` (it was ambiguous and the LLM was off, failed or over the cap).
+
 ## Running locally (Docker)
 
-To run the full stack (Detector + Web Server) locally:
+```bash
+docker build -t flaky-detector .
+docker run -d --name flaky-detector -p 8080:8080 \
+  -v $(pwd)/config.yaml:/app/config.yaml:ro \
+  -v $(pwd)/data:/data \
+  -e CHECK_INTERVAL=3600 \
+  flaky-detector
+```
 
-1.  **Build the Image:**
-
-    ```bash
-    docker build -t flaky-detector .
-    ```
-
-2.  **Prepare Config:**
-    Create a local `config.yaml` (see above) and a data directory.
-
-3.  **Run Container:**
-
-    ```bash
-    docker run -d \
-      --name flaky-detector \
-      -p 8080:8080 \
-      -v $(pwd)/config.yaml:/app/config.yaml:ro \
-      -v $(pwd)/data:/data \
-      -e CHECK_INTERVAL=3600 \
-      flaky-detector
-    ```
-
-      * **CHECK\_INTERVAL**: Time in seconds between analysis runs (Default: 14400 / 4 hours).
-      * **Port 8080**: Exposes the `flaky_tests.json` file.
+  * **CHECK\_INTERVAL**: seconds between runs (default 14400, 4 hours).
+  * **Port 8080**: serves `flaky_tests.json`.
 
 ## Running locally (Python)
 
-For development or debugging scripts without Docker:
-
 ```bash
-# Install deps
 pip install -r requirements.txt
-
-# Run the detector
-python3 src/flaky_detector.py --config config.yaml
-
-# Run the server
-python3 src/serve_results.py --dir ./data
+python3 src/flaky_detector.py --config config.yaml   # one run
+python3 src/serve_results.py --dir ./data            # the web server
 ```
+
+Tests: `pip install -r requirements-dev.txt && python -m pytest`.
 
 ## Deployment (Salt states)
 
-This service can be deployed via Salt to a monitoring infrastructure.
+Only the config template changed with v2. The container state is the same as before, with the image pinned to a version.
 
-  * **Registry:** `ghcr.io/srbarrios/jenkins-flaky-tests-detector`
-  * **Salt State:** `monitoring.jenkins_flaky_tests_detector`
-  * **Pillar:** Secrets (API Keys) are managed in the Salt Pillar.
+  * **Registry:** `ghcr.io/srbarrios/jenkins-flaky-tests-detector` (pin a tag, e.g. `:2.0.0`)
+  * **Salt state:** `monitoring.jenkins_flaky_tests_detector`
+  * **Pillar:** the API key (optional) is managed in the Salt Pillar.
 
-The Salt state handles the creation of the configuration file (injecting secrets) and the management of the Docker container lifecycle.
-
-/srv/salt/monitoring/jenkins_flaky_tests_detector/jenkins_flaky_tests_detector.sls:
+`/srv/salt/monitoring/jenkins_flaky_tests_detector/jenkins_flaky_tests_detector_config.yaml.j2`:
 ```YAML
-# 1. Create the Host Directory for Persistence and Config
-/data/jenkins-flaky-tests-detector:
-  file.directory:
-    - user: root
-    - group: root
-    - mode: 755
-    - makedirs: True
-
-# 2. Deploy the Configuration File (Templated with Secrets)
-/data/jenkins-flaky-tests-detector/config.yaml:
-  file.managed:
-    - source: salt://monitoring/files/jenkins_flaky_tests_detector_config.yaml.j2
-    - template: jinja
-    - user: root
-    - group: root
-    - mode: 644
-    - require:
-      - file: /data/jenkins-flaky-tests-detector
-    - defaults:
-        # Pull secrets from Salt Pillar
-        api_key: {{ pillar['flaky_tests_detection']['gemini_api_key'] }}
-        prom_url: {{ pillar['flaky_tests_detection']['prometheus_url'] }}
-        job_name: {{ pillar['flaky_tests_detection']['job_name'] }}
-        # Hardcode internal container paths
-        output_dir: "/data"
-
-# 3. Run the Docker Container
-jenkins-flaky-tests-detector:
-  docker_container.running:
-    - name: jenkins-flaky-tests-detector
-    - image: ghcr.io/srbarrios/jenkins-flaky-tests-detector:latest
-    - binds:
-      # Mount the config file to where the python script expects it
-      - /data/jenkins-flaky-tests-detector/config.yaml:/app/config.yaml:ro
-      # Mount the data directory so the JSON persists if container restarts
-      - /data/jenkins-flaky-tests-detector/output:/data
-    - port_bindings:
-      - <THE_EXPOSED_PORT>:8080
-    - environment:
-      - CHECK_INTERVAL: 14400 # 4 Hours in seconds
-    - restart_policy: always
-    - detach: True
-    - watch:
-      - file: /data/jenkins-flaky-tests-detector/config.yaml
-```
-/srv/salt/monitoring/jenkins_flaky_tests_detector/jenkins_flaky_tests_detector_config.yaml.j2:
-```YAML
-prometheus:
-  url: "{{ prom_url }}"
-  job_name: "{{ job_name }}"
-  lookback_days: 60
-  step_seconds: 3600
+exporter:
+  url: "{{ exporter_url }}"
+  job: "{{ job_name }}"
 
 gemini:
   api_key: "{{ api_key }}"
-  model: "gemini-1.5-pro-latest"
+  model: "gemini-2.5-flash"
 
 output:
-  # This points to the internal container path defined in Dockerfile/Entrypoint
-  directory: "{{ output_dir }}" 
+  directory: "{{ output_dir }}"
   filename: "flaky_tests.json"
 ```
 
-/srv/pillar/monitoring.sls
-```YAML
-flaky_tests_detection:
-  prometheus_url: "http://..." 
-  gemini_api_key: "..."
-  job_name: "..."
-```
+In the state, replace `prom_url` with `exporter_url: {{ pillar['flaky_tests_detection']['exporter_url'] }}`, set `image: ghcr.io/srbarrios/jenkins-flaky-tests-detector:2.0.0` and keep the binds, port and `CHECK_INTERVAL`. In the Pillar, `prometheus_url` becomes `exporter_url`. Stay on v1 with the image `:v1.0.0` and the old template (see [MIGRATION.md](MIGRATION.md)).
 
 ## Grafana Integration
 
@@ -197,7 +161,7 @@ To visualize the data, create a new panel using the **Infinity Data Source**.
 3.  **UQL Query**:
     ```text
     parse-json
-    | project "test_suite", "test_case", "flakiness_score", "failure_pattern", "reasoning"
+    | project "job_name", "test_suite", "test_case", "flakiness_score", "failure_pattern", "reasoning", "source"
     | filter "flakiness_score" > 0.5
     | order by "flakiness_score" desc
     ```
@@ -439,15 +403,13 @@ Grafana Dashboard example:
 
 ## Troubleshooting
 
-**Logs:**
-View the logs of the detection process:
+**Logs:** `docker logs -f flaky-detector`
 
-```bash
-docker logs -f flaky-detector
-```
+**Common errors:**
 
-**Common Errors:**
-
-  * `401 Unauthorized`: Check your Gemini API key in `config.yaml`.
-  * `Empty JSON`: Check if Prometheus is reachable or if the Job Name in config matches existing metrics.
-  * `Connection Refused`: Ensure the container port 8080 is mapped correctly.
+  * `This is a v1 configuration`: the config still has a `prometheus:` section. See [MIGRATION.md](MIGRATION.md).
+  * `answered 404 for /api/v1/tests`: that URL is not `jenkins-testops-exporter`, it is older than v0.2.0, or `tests.classification.enabled` is false.
+  * `cannot reach the exporter`: check `exporter.url` and the network between both containers. The previous report is kept.
+  * `LLM failed for ...`: check the key, the model name and your quota. Those tests keep the exporter's verdict.
+  * Empty list: the exporter only reports tests that have failed. A healthy suite gives `[]`.
+  * `Connection Refused` on port 8080: map the container port.
